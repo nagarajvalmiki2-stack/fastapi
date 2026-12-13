@@ -1,0 +1,3 @@
+BINANCE_FUTURES_TESTNET_API_KEY=ನಿಮ್ಮ_futures_demo_api_key
+BINANCE_FUTURES_TESTNET_SECRET=ನಿಮ್ಮ_futures_demo_secret_key
+BINANCE_FUTURES_BASE_URL=https://testnet.binancefuture.com
