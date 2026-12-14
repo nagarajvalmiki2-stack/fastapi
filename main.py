@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -16,10 +16,11 @@ load_dotenv()
 API_KEY = os.getenv("BINANCE_FUTURES_TESTNET_API_KEY", "").strip()
 API_SECRET = os.getenv("BINANCE_FUTURES_TESTNET_SECRET", "").strip()
 BASE_URL = os.getenv(
-    "BINANCE_FUTURES_BASE_URL", "https://demo-fapi.binance.com"
-).rstrip("/")
+    "BINANCE_FUTURES_BASE_URL", "https://fapi.binance.com"
+).strip().rstrip("/")
+APP_API_TOKEN = os.getenv("APP_API_TOKEN", "").strip()
 
-app = FastAPI(title="Crypto Intel Pro - Binance Futures Demo Backend")
+app = FastAPI(title="Crypto Intel Pro - Binance Futures Backend")
 
 app.add_middleware(
     CORSMiddleware,
@@ -29,12 +30,24 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# 5-second cache on read endpoints to prevent Binance -1003 IP rate-limit bans
+_read_cache: dict = {}
+CACHE_TTL_SECONDS = 5.0
+
+
+def verify_app_token(x_api_token: Optional[str] = Header(default=None)) -> None:
+    if APP_API_TOKEN and x_api_token != APP_API_TOKEN:
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized: Invalid or missing X-API-TOKEN.",
+        )
+
 
 class TestOrderRequest(BaseModel):
     symbol: str = Field(default="BTCUSDT", description="Trading pair, e.g., BTCUSDT")
     side: str = Field(..., pattern="^(BUY|SELL)$")
     quantity: float = Field(..., gt=0)
-    leverage: int = Field(default=2, ge=1, le=2, description="Max 2x leverage enforced")
+    leverage: int = Field(default=2, ge=1, le=20, description="Leverage cap")
     order_type: str = Field(default="MARKET", pattern="^(MARKET|LIMIT)$")
     price: Optional[float] = Field(default=None, gt=0)
 
@@ -100,41 +113,55 @@ async def health():
 
     return {
         "status": "ok",
-        "mode": "BINANCE_FUTURES_DEMO",
+        "mode": "LIVE" if "fapi.binance.com" in BASE_URL and "demo" not in BASE_URL else "DEMO",
         "base_url": BASE_URL,
         "credentials_configured": bool(API_KEY and API_SECRET),
+        "token_protection_enabled": bool(APP_API_TOKEN),
         "exchange_ping": ping_status,
     }
 
 
-@app.get("/account/balance")
+@app.get("/account/balance", dependencies=[Depends(verify_app_token)])
 async def get_balance():
+    now = time.time()
+    cached = _read_cache.get("balance")
+    if cached and (now - cached["ts"]) < CACHE_TTL_SECONDS:
+        return cached["data"]
+
     balances = await _binance_request("GET", "/fapi/v2/balance", signed=True)
     usdt = next((b for b in balances if b.get("asset") == "USDT"), None)
     total_usdt = float(usdt["balance"]) if usdt else 0.0
     avail_usdt = float(usdt["availableBalance"]) if usdt else 0.0
-    return {
+    result = {
         "status": "connected",
         "asset": "USDT",
         "balance": total_usdt,
         "availableBalance": avail_usdt,
         "all_balances": balances,
     }
+    _read_cache["balance"] = {"ts": now, "data": result}
+    return result
 
 
-@app.get("/positions")
+@app.get("/positions", dependencies=[Depends(verify_app_token)])
 async def get_positions():
-    """Returns currently open USD-M Futures Demo positions."""
+    now = time.time()
+    cached = _read_cache.get("positions")
+    if cached and (now - cached["ts"]) < CACHE_TTL_SECONDS:
+        return cached["data"]
+
     positions = await _binance_request("GET", "/fapi/v2/positionRisk", signed=True)
     active = [p for p in positions if float(p.get("positionAmt", "0")) != 0.0]
-    return {"status": "ok", "count": len(active), "positions": active}
+    result = {"status": "ok", "count": len(active), "positions": active}
+    _read_cache["positions"] = {"ts": now, "data": result}
+    return result
 
 
-@app.post("/order/test")
-async def place_demo_order(order: TestOrderRequest):
+@app.post("/order/test", dependencies=[Depends(verify_app_token)])
+async def place_order(order: TestOrderRequest):
     symbol = order.symbol.upper()
+    _read_cache.clear()
 
-    # 1. Enforce Isolated margin (ignore if already isolated or position open)
     try:
         await _binance_request(
             "POST",
@@ -145,7 +172,6 @@ async def place_demo_order(order: TestOrderRequest):
     except HTTPException:
         pass
 
-    # 2. Enforce max 2x leverage
     await _binance_request(
         "POST",
         "/fapi/v1/leverage",
@@ -153,7 +179,6 @@ async def place_demo_order(order: TestOrderRequest):
         signed=True,
     )
 
-    # 3. Submit order
     order_params = {
         "symbol": symbol,
         "side": order.side,
@@ -170,18 +195,17 @@ async def place_demo_order(order: TestOrderRequest):
     return {"status": "submitted", "order": result}
 
 
-@app.post("/e-stop")
-@app.post("/estop")
-@app.post("/emergency-stop")
-@app.post("/api/e-stop")
-@app.post("/liquidate")
+@app.post("/e-stop", dependencies=[Depends(verify_app_token)])
+@app.post("/estop", dependencies=[Depends(verify_app_token)])
+@app.post("/emergency-stop", dependencies=[Depends(verify_app_token)])
+@app.post("/api/e-stop", dependencies=[Depends(verify_app_token)])
+@app.post("/liquidate", dependencies=[Depends(verify_app_token)])
 async def emergency_stop():
-    """Cancels all open Futures Demo orders and closes all open positions at market."""
+    _read_cache.clear()
     cancelled_symbols = []
     closed_positions = []
     errors = []
 
-    # 1. Cancel all open orders
     try:
         open_orders = await _binance_request("GET", "/fapi/v1/openOrders", signed=True)
         symbols_with_orders = sorted({o["symbol"] for o in open_orders if "symbol" in o})
@@ -196,7 +220,6 @@ async def emergency_stop():
     except HTTPException as exc:
         errors.append({"action": "fetch_open_orders", "detail": exc.detail})
 
-    # 2. Fetch and close all open positions
     positions = await _binance_request("GET", "/fapi/v2/positionRisk", signed=True)
     for pos in positions:
         raw_amt = str(pos.get("positionAmt", "0")).strip()
