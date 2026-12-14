@@ -16,7 +16,7 @@ load_dotenv()
 API_KEY = os.getenv("BINANCE_FUTURES_TESTNET_API_KEY", "").strip()
 API_SECRET = os.getenv("BINANCE_FUTURES_TESTNET_SECRET", "").strip()
 BASE_URL = os.getenv(
-    "BINANCE_FUTURES_BASE_URL", "https://testnet.binancefuture.com"
+    "BINANCE_FUTURES_BASE_URL", "https://demo-fapi.binance.com"
 ).rstrip("/")
 
 app = FastAPI(title="Crypto Intel Pro - Binance Futures Demo Backend")
@@ -59,7 +59,9 @@ def _sign_params(params: dict) -> str:
     return f"{query_string}&signature={signature}"
 
 
-async def _binance_request(method: str, path: str, params: Optional[dict] = None, signed: bool = True):
+async def _binance_request(
+    method: str, path: str, params: Optional[dict] = None, signed: bool = True
+):
     params = dict(params or {})
     headers = {"X-MBX-APIKEY": API_KEY} if API_KEY else {}
 
@@ -90,7 +92,6 @@ async def _binance_request(method: str, path: str, params: Optional[dict] = None
 
 @app.get("/health")
 async def health():
-    """ಸರ್ವರ್ ಮತ್ತು Binance Futures Testnet ಸಂಪರ್ಕ ಪರಿಶೀಲನೆ."""
     ping_status = "ok"
     try:
         await _binance_request("GET", "/fapi/v1/ping", signed=False)
@@ -108,32 +109,53 @@ async def health():
 
 @app.get("/account/balance")
 async def get_balance():
-    """Futures Demo ಖಾತೆಯ ವರ್ಚುವಲ್ USDT ಬ್ಯಾಲೆನ್ಸ್ ಪಡೆಯುತ್ತದೆ."""
     balances = await _binance_request("GET", "/fapi/v2/balance", signed=True)
     usdt = next((b for b in balances if b.get("asset") == "USDT"), None)
+    total_usdt = float(usdt["balance"]) if usdt else 0.0
+    avail_usdt = float(usdt["availableBalance"]) if usdt else 0.0
     return {
         "status": "connected",
         "asset": "USDT",
-        "balance": float(usdt["balance"]) if usdt else 0.0,
-        "availableBalance": float(usdt["availableBalance"]) if usdt else 0.0,
+        "balance": total_usdt,
+        "availableBalance": avail_usdt,
         "all_balances": balances,
     }
 
 
+@app.get("/positions")
+async def get_positions():
+    """Returns currently open USD-M Futures Demo positions."""
+    positions = await _binance_request("GET", "/fapi/v2/positionRisk", signed=True)
+    active = [p for p in positions if float(p.get("positionAmt", "0")) != 0.0]
+    return {"status": "ok", "count": len(active), "positions": active}
+
+
 @app.post("/order/test")
 async def place_demo_order(order: TestOrderRequest):
-    """ಗರಿಷ್ಠ 2x ಲೆವರೇಜ್ ಮಿತಿಯೊಂದಿಗೆ Futures Demo ಟೆಸ್ಟ್ ಆರ್ಡರ್ ಹಾಕುತ್ತದೆ."""
-    # 1. ಗರಿಷ್ಠ 2x ಲೆವರೇಜ್ ಸೆಟ್ ಮಾಡಿ
+    symbol = order.symbol.upper()
+
+    # 1. Enforce Isolated margin (ignore if already isolated or position open)
+    try:
+        await _binance_request(
+            "POST",
+            "/fapi/v1/marginType",
+            params={"symbol": symbol, "marginType": "ISOLATED"},
+            signed=True,
+        )
+    except HTTPException:
+        pass
+
+    # 2. Enforce max 2x leverage
     await _binance_request(
         "POST",
         "/fapi/v1/leverage",
-        params={"symbol": order.symbol.upper(), "leverage": order.leverage},
+        params={"symbol": symbol, "leverage": order.leverage},
         signed=True,
     )
 
-    # 2. ಆರ್ಡರ್ ಪ್ಯಾರಾಮೀಟರ್‌ಗಳನ್ನು ಸಿದ್ಧಪಡಿಸಿ
+    # 3. Submit order
     order_params = {
-        "symbol": order.symbol.upper(),
+        "symbol": symbol,
         "side": order.side,
         "type": order.order_type,
         "quantity": order.quantity,
@@ -146,3 +168,67 @@ async def place_demo_order(order: TestOrderRequest):
 
     result = await _binance_request("POST", "/fapi/v1/order", params=order_params, signed=True)
     return {"status": "submitted", "order": result}
+
+
+@app.post("/e-stop")
+@app.post("/estop")
+@app.post("/emergency-stop")
+@app.post("/api/e-stop")
+@app.post("/liquidate")
+async def emergency_stop():
+    """Cancels all open Futures Demo orders and closes all open positions at market."""
+    cancelled_symbols = []
+    closed_positions = []
+    errors = []
+
+    # 1. Cancel all open orders
+    try:
+        open_orders = await _binance_request("GET", "/fapi/v1/openOrders", signed=True)
+        symbols_with_orders = sorted({o["symbol"] for o in open_orders if "symbol" in o})
+        for sym in symbols_with_orders:
+            try:
+                await _binance_request(
+                    "DELETE", "/fapi/v1/allOpenOrders", params={"symbol": sym}, signed=True
+                )
+                cancelled_symbols.append(sym)
+            except HTTPException as exc:
+                errors.append({"symbol": sym, "action": "cancel_orders", "detail": exc.detail})
+    except HTTPException as exc:
+        errors.append({"action": "fetch_open_orders", "detail": exc.detail})
+
+    # 2. Fetch and close all open positions
+    positions = await _binance_request("GET", "/fapi/v2/positionRisk", signed=True)
+    for pos in positions:
+        raw_amt = str(pos.get("positionAmt", "0")).strip()
+        amt = float(raw_amt)
+        if amt == 0.0:
+            continue
+
+        sym = pos["symbol"]
+        close_side = "SELL" if amt > 0 else "BUY"
+        qty = raw_amt.lstrip("-")
+        position_side = pos.get("positionSide", "BOTH")
+
+        close_params = {
+            "symbol": sym,
+            "side": close_side,
+            "type": "MARKET",
+            "quantity": qty,
+        }
+        if position_side in ("LONG", "SHORT"):
+            close_params["positionSide"] = position_side
+        else:
+            close_params["reduceOnly"] = "true"
+
+        try:
+            res = await _binance_request("POST", "/fapi/v1/order", params=close_params, signed=True)
+            closed_positions.append({"symbol": sym, "side": close_side, "quantity": qty, "order": res})
+        except HTTPException as exc:
+            errors.append({"symbol": sym, "action": "close_position", "detail": exc.detail})
+
+    return {
+        "status": "liquidated" if not errors else "partial_error",
+        "cancelled_symbols": cancelled_symbols,
+        "closed_positions": closed_positions,
+        "errors": errors,
+    }
